@@ -1,0 +1,383 @@
+---
+title: "Getting Started"
+format: 
+    html:
+        embed-resources: true
+        toc: true
+        page-layout: full
+---
+
+Hi! This notebook is meant for reserachers who are not yet familiar with `stan`, and who may not be very familiar with Bayesian models in general. Hopefully, reading through this document will make building Bayesian models for Common Era paleoclimate reconstructions more accessible. 
+
+If you're already familiar with `stan` and Bayesian models, skip to the end for some extra documentation on the inputs expected from our stan models.
+
+<details>
+  <summary>Click here if you're wondering why a paleoclimatologist might want to use a Bayesian model</summary>
+
+One cool addition to the paleoclimate field is the development of *proxy system models*, which model proxy measurements as a function of climate variables. This is in contrast to methods which more directly model climate variables as a function of proxy measurements. 
+
+This switch of model input and output can make things quite tricky from a methods development point of view. Bayesian models are a nice way of handling this additional trickiness. Here's what I mean: 
+
+If we create a statistical model `proxy` $\mapsto$ `climate`, then getting a paleoclimate reconstruction is straightforward: we can "calibrate" our model in the instrumental period, and generate a paleoclimate reconstruction by passing in older proxy measurements.
+
+However.. If we create a statistical model `climate` $\mapsto$ `proxy`, then getting a paleoclimate reconstruction is a bit harder: we can still calibrate our model in the instrumental period, but to get a paleoclimate reconstruction, we need to "invert" the learned relationship between proxy and climate, and then apply that inverted relationship to older proxy measurements to get a reconstruction. This inversion can be hard, especially when it comes to complex proxy system models. Also, the inversion can make quantifying methods-based reconstruction uncertainty very tricky. (For an example, see Paleoclimate Data Assimilation)
+
+One approach to solving these **inverse problems** is to treat the paleoclimate reconstruction problem as a giant missing data problem: we have a regression model relating climate to proxy measurements, and all the proxy measurements are there, but the unknown paleoclimate is all missing. Using this approach, our reconstruction task is to estimate these missing values.
+
+While we could tackle this missing data approach from the frequentist point of view, it would be quite a lot of trouble to set up. Now that there are modern multi-purpose programming languages for Bayesian inference (like `stan`, which we will be discussing shortly), it is more straightforward to take the Bayesian approach. 
+
+Here are some other nice features of Bayesian models, beyond its advantages with working with proxy system models:
+
+- The output of Bayesian models naturally has uncertainty quantification "baked in", so there is much less faff when it comes to trying to generate uncertainty intervals. 
+
+- Prior information can be more explicitly written into the model through prior distribtions on parameters. Stating the priors explicitly can be a good way to force us to think about what our models are doing.
+
+</details>
+
+
+
+
+## Model 1: a simple yearly calibration for a single tree
+
+
+To start, let's just think about a simple calibration: in the example data below, we have a single record of tree-ring width measurements, which span years 1836 to 2003. We also have instrumental precipitation data for the same region, starts in 1895.
+
+For now, let's think about just trying to learn the relationship between DJF-average precipitation and TRW during the years where we have data for both available. In our case, that's 1895 to 2003.
+
+
+```{r}
+#| echo: false
+#| warning: false
+#| tbl-cap: Example data
+#| tbl-subcap: ["yearly proxy", "yearly climate"]
+#| layout-ncol: 2
+library(tidyverse)
+library(here)
+theme_set(theme_bw())
+
+proxy_df <- read_csv(here('data', 'blueoaks_long.csv'))
+climate_df <- read_csv(here('data', 'prism_casestudy.csv'))
+
+# pick the first tree I saw
+tree_one <- proxy_df %>%
+    filter(tree_id == 'B2701A') %>%
+    select(tree_id, year, trw) %>%
+    mutate(tree_id = "tree1")
+
+# aggregate to yearly climate
+djf_df <- climate_df %>%
+    filter(month %in% c('Dec', 'Jan', 'Feb')) %>%
+    group_by(year) %>%
+    summarize(djf_avg_precip = mean(prcp))
+
+knitr::kable(head(tree_one))
+
+knitr::kable(head(djf_df))
+```
+
+
+
+Let's assume a simple linear relationship for this proxy system model -- that is, let's assume that 
+$$\text{proxy}_t \sim N(\alpha + \beta\text{DJF-average precip}_t, \sigma^2)$$
+
+where $t = 1895, 1896, \dots, 2003$. All of the proxy and precipitation data is availble, so the only terms we need to estimate are $\alpha$, $\beta$, and $\sigma$.
+
+Here's how we can define this model in `stan`:
+
+First, we need to tell `stan` what data it should expect to see. A `stan` program is made up of a bunch of **blocks**, and the data block is where we write out what data the program is going to need. In our case, it looks like this:
+
+```
+data {
+  int<lower=0> N_years;
+  vector[N_years] climate;
+  vector[N_years] proxy;
+}
+```
+
+In that chunk of code, we told `stan` that the program should expect three objects:
+
+- a non-negative integer, `N_years` specifying the number of years we're modeling, 
+- an annual climate vector, `climate`, with length `N_years`, and
+- an annual proxy vector, `proxy`, with length `N_years`. 
+
+Note that `stan` requires to be pretty careful about syntax! We need to specify the type (in our case, `int` or `vector`), and the length of each vector. We can also optionally tell `stan` that the `N_years` variable will have a lower bound of 0 (because we can't have negative number of years).
+
+In `R`, we can preprocess the data, define these objects, and put them into a list:
+
+```{r}
+# joined dataset containing overlapping years only. one row per year.
+calib_only_df <- inner_join(tree_one, djf_df, by = 'year')
+
+model1_input <- list(
+    N_years = nrow(calib_only_df),
+    climate = calib_only_df$djf_avg_precip,
+    proxy = calib_only_df$trw
+)
+
+model1_input
+```
+
+
+We'll pass that data into `stan` in a little bit. But first, we need to tell `stan` what we want it to learn. As we saw earlier, the only parameters in this model are $\alpha$, $\beta$, and $\sigma$. We can tell `stan` this in the **parameters block**:
+
+```
+parameters {
+  real alpha;
+  real beta;
+  real<lower=0> sigma;
+}
+```
+
+Great! We told `stan` that there are three parameters -- all of the parameters are real numbers, and the standard deviation $\sigma$, should be positive.
+
+Next, we need to tell `stan` what these parameters mean, and how they interact with the data. This is the **model block**:
+
+```
+model {
+  proxy ~ normal(alpha + beta * climate, sigma);
+}
+```
+
+This looks pretty similar to the equation we had up above! Note that we could have also put priors on each of the three parameters here, but we can exclude them and `stan` will default to using flat priors.
+
+The data, parameter, and model blocks are thrown into a single file in `/building_blocks/0_single_tree_calib.stan`. Now, we just need to give `stan` the required data. Here I'm using the `rstan` package, which provides an interface with `R`, but similar packages exist for python, julia, matlab, or even just the command line. You can process your data however you want, as long as you can give `stan` the data it's looking for.
+
+```{r}
+#| eval: false
+library(rstan)
+
+model1 <- stan(here('building_blocks', '0_single_tree_calib.stan'), data = model1_input)
+```
+
+This is beyond the scope of this blurb, but if `stan` threw errors or warning at you, it might be useful to know that the `stan` function has a bunch of different optional parameters to tweak.
+
+Once the model is done running, we can examine the results! In `R`, I like the `shinystan` package as a quick interactive tool for inspecting model output. 
+
+```{r}
+#| eval: false
+library(shinystan)
+launch_shinystan(model1)
+```
+
+## Model 2: calibration and reconstruction for a single tree
+
+In the above model, we used all of the old instrumental preciptation data (i.e., going back to 1895), but we did not use all of the proxy data (recall, our tree record went back to 1836). The reconstruction task is to apply the proxy-climate relationship we just learned to old tree-ring records to estimate precipitation from 1836-1895. Let's fit this model in stan!
+
+Our new data block looks like this:
+
+```
+data {
+  int<lower=0> N_years;
+  int<lower=0> N_years_obs;
+  vector[N_years_obs] climate_obs;
+  vector[N_years] proxy;
+}
+```
+
+Compared to the previous example, here's what's changed:
+
+- `N_years` now refers to the number of years in the entire period 1836 - 2003 (rather than 1895-2003)
+- `N_years_obs` now refers to the number of years in the period 1895 - 2003
+- `proxy` now has `N_years` worth of data, but `climate_obs` only has `N_years_obs` worth of data. In other words, we're using all of the proxy data now! Here's how we would format the data in R:
+
+```{r}
+
+
+model2_input <- list(
+  N_years = nrow(tree_one),
+  N_years_obs = nrow(calib_only_df),
+  climate_obs = calib_only_df$djf_avg_precip,
+  proxy = tree_one$trw
+)
+
+model2_input
+```
+
+
+We can also introduce a new block type in `stan`, called the `transformed data` block. We can use this section to define new variables, which only depend on the input data:
+
+```
+transformed data {
+  int<lower=0> N_years_mis;
+  N_years_mis = N_years - N_years_obs;
+}
+```
+
+In our case, we've defined a new variables `N_years_mis`, which contains the number of years where we have proxy data but not instrumental climate data. This newly created variable helps us out with our new parameters block:
+
+```
+parameters {
+  real alpha;
+  real beta;
+  real<lower=0> sigma;
+  vector[N_years_mis] climate_mis;
+}
+```
+
+In contrast to the parameters block in Model 1, we have introduced a new vector, `climate_mis`, which will contain the reconstruction.
+
+Let's also take this opportunity to learn one more new `stan` block: the `transformed paramters` block:
+
+```
+transformed parameters{
+  vector[N_years] climate;
+  climate[1:N_years_mis] = climate_mis;
+  climate[N_years_mis+1:N_years] = climate_obs;
+}
+```
+
+Similar to the `transformed data` block, the `transformed parameters` block allows us to define new variables which depend on the `parameters` and  data blocks. In our case, we define a new variable `climate`, which just concatenates the reconstruction with the observed climate data into a single vector. This concatenation allows the model block to look nearly identical to the previous example:
+
+```
+model {
+  climate_mis ~ normal(0, 5);
+  proxy ~ normal(alpha + beta * climate, sigma);
+}
+```
+
+The second line looks exactly the same as model 1! The first line is not strictly necessary for the code to run, but it puts a prior on reconstruction values. This line is included to emphasize that our code is now producing a reconstruction simultaneously alongside learning the regession parameters, and to emphasize that it's probably a good idea to set priors on each parameter in the `parameter` block. Note also that `climate_mis` is a vector of length `N_years_mis`, and the above code is shorthand for using the same $N(0, 5)$ prior on each year's reconstruction.
+
+
+All of these stan blocks are put together in the `/building_blocks/1_single_tree_reconstruct.stan`, so we can run the model as follows:
+
+```{r}
+#| eval: false
+model2 <- stan(here('building_blocks', '1_single_tree_reconstruct.stan'), data = model2_input)
+```
+
+Again, if you like working in `R`, then shinystan is a great tool for quickly examining the model output!
+
+I hope that the key takeaway from this section is that a calibration model (which could be a complex proxy system model) can be turned into a joint reconstruction + calibration model with *minimal code changes*! However, this comes with the caveat that these models tend to be more difficult to fit, and might require some extra tweaking.
+
+
+## Model 3: calibration and reconstruction for multiple trees
+
+Let's continue by now extending our analysis to two trees. Let's assume that each tree has the same relationship with DJF precipitation, so that the regression parameters will be learned using both trees. From a coding perspective, the main challenge with this extension is handling the fact that the different trees lived during different periods: note below that our newly added second tree starts from 1826, while the first tree starts from 1836. 
+
+Our goal with this model will be to reconstruct DJF-average precipitation for years 1826-2003. For the years 1836-2003, both trees will be used to inform the reconstruction.
+
+```{r}
+#| echo: false
+
+# this is the second tree!
+tree_two <- proxy_df %>%
+    filter(tree_id %in% 'B2702A') %>%
+    select(tree_id, year, trw) %>%
+    mutate(tree_id = "tree2")
+
+bind_rows(tree_one, tree_two) %>%
+  ggplot(aes(year, trw)) +
+  geom_line(aes(color = tree_id), alpha = 0.7)  +
+  labs(title = 'two TRW series')
+
+```
+
+
+To include this second tree ring series, here's what our new data block looks like:
+
+```
+data {
+  int<lower=0> N_years; // total number of years we have ANY tree ring data
+  int<lower=0> N_years_obs; // total number of years we have clim data
+  int<lower=0> N_trees;
+
+  vector[N_years_obs] climate_obs;
+  array[N_trees] int s; // length of each tree ring series
+  array[N_trees] int start_years; // start year of each tree
+  vector[sum(s)] proxy; // long vector with all trees concatenated
+
+}
+```
+
+In comparison to the previous model, we've added the following variables
+
+- `N_trees`, containing the number of trees we're working with. (in our example, `N_trees = 2`).
+- `s`, containing the number of years spanned by each tree. In our case, tree1 spans 1836-2003, so `s[1]` = 168. 
+- `start_years`, containing the first year of each tree. In our case, tree1 starts in 1836, so `start_years[1] = 1836`
+
+Compared to the previous model, we've also modified the `proxy` variable: it is still a vector, but now it has the second tree added onto the first. This is why the vector is now of length `sum(s)`: the first tree is in the first `s[1]` elements, and the second tree is in the last `s[2]` elements.
+
+Here's how we would format the data in `R` (but note, you can just as easily do this data processing in another coding language!)
+
+```{r}
+
+model3_input <- list(
+  N_years = max(c(tree_one$year, tree_two$year)) - min(c(tree_one$year, tree_two$year)) + 1, 
+  N_years_obs = nrow(calib_only_df),
+  N_trees = 2,
+  climate_obs = calib_only_df$djf_avg_precip,
+  s = c(nrow(tree_one), nrow(tree_two)),
+  start_years = c(min(tree_one$year), min(tree_two$year)),
+  proxy = c(tree_one$trw, tree_two$trw)
+)
+
+model3_input
+```
+
+
+
+Here's the transformed data block:
+
+```
+transformed data {
+  int<lower=0> N_years_mis;
+  int<lower=0> reconstruction_start_year;
+  array[N_trees] int start_index; // the clim index corresponding to the tree's start year
+
+  N_years_mis = N_years - N_years_obs;
+  reconstruction_start_year = min(start_years);
+
+  for(i in 1:N_trees){
+    start_index[i] = start_years[i] - reconstruction_start_year + 1;
+  }
+}
+```
+
+Compared to the previous section, we've added a few variables:
+- `reconstruction_start_year` tracks the first year of our reconstruction -- in our case, 1826.
+- `start_index` tracks where each proxy record starts to help with the reconstruction. In our case, the first TRW record starts in 1836, which is the 11th year of the reconstruction. In other words, `start_index[1]` = 11. 
+
+With these additions, there are no changes needed to the `parameters` and `transformed parameters` block, compared to the previous model! The last change occurs in the `model` block itself:
+
+```
+model {
+  int pos;
+  pos = 1;
+  for(i in 1:N_trees){
+    segment(proxy, pos, s[i]) ~ normal(alpha + beta*segment(climate, start_index[i], s[i]), sigma);
+    pos = pos + s[i];
+  }
+}
+```
+
+Breaking down the for-loop:
+
+- `segment(proxy, pos, s[i])` pulls out a vector, containing just the first tree (e.g. when $i=1$, this is the first `s[1]` elements)
+- `segment(climate, start_index[i], s[i])` pulls out the climate in the corresponding years (e.g. 1836-2003 for the first tree, and 1826-2003 for the second tree)
+
+Now that each tree has been temporally matched to its corresponding climate variable, we can fit the same regression model as the previous examples!
+
+- note: this is the first time we've defined a variable (`pos`) inside the `model` block! This is only done for temporary variables that we don't want to have saved in the output.
+
+
+These model blocks are put together in the file `/building_blocks/2_multi_tree_reconstruct.stan`, and can be run in the same way as the other models.
+
+```{r}
+#| eval: false
+model3 <- stan(here('building_blocks', '2_multi_tree_reconstruct.stan'), data = model3_input)
+```
+
+## Getting to the final model
+
+The building blocks above are a great conceptual representation of what's going on in our models. But to get the the final version of our stan code, there are a few more steps:
+
+- our proposed model operates on monthly climate rather than yearly climate
+- additional model components are added, like an autoregressive process and model discrepancy term
+- priors are added
+
+
+In addition, there are a bunch of little optimization tricks that make the model more amenable to `stan`'s sampling algorithm. Some of the big ones are:
+
+- scaling variables to be unit scale (or removing climatology, ect)
+- reparametrizing variables (e.g. the AR process in our models)
+- Using built in stan vectorized functions whenever possible
